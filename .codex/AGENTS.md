@@ -20,3 +20,5 @@ DSH 官方资料：
 - Python SDK 文档：https://deepseek-harness.github.io/deepseek-harness/guide/python-sdk
 
 涉及 SDK 的具体接口时，请优先查阅官方文档和实际源码，避免凭经验假设接口的存在及调用方式。
+
+项目的阶段规划、当前已完成边界、核心算法依据及下一步路线图维护在 `docs/STATUS.md` 中，开展新阶段开发前请先阅读。

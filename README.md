@@ -69,3 +69,7 @@ runtime/<run>/
 ./runtime/<run>/build/run-qemu.sh /path/to/poc_dir
 # 虚拟机内宿主机目录自动挂载在 /mnt/host
 ```
+
+## 项目架构与当前进度
+
+关于本项目的宏观研究规划、当前已完成阶段边界、Agent 与确定性管线的切分设计以及最小触发配置推断算法依据，请参阅 [docs/STATUS.md](docs/STATUS.md)。
