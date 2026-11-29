@@ -56,7 +56,7 @@ class ModelConfig:
 
 
 def _harness_patch(config: ModelConfig, tools: bool) -> list[dict]:
-    patch = [
+    patch: list[dict] = [
         {"id": "session-log-deepseek", "disabled": True},
         {"id": "plugin-package-inventory-deepseek", "disabled": True},
     ]
@@ -79,7 +79,7 @@ def _harness_patch(config: ModelConfig, tools: bool) -> list[dict]:
                             "apiKeyEnv": "KREPROLAB_MODEL_API_KEY",
                             "baseURL": config.base_url,
                             "models": [{"id": config.model}],
-                            "retryPolicy": {"mode": "normal", "maxRetries": 0},
+                            "retryPolicy": {"mode": "normal", "maxRetries": 2},
                         },
                     },
                 },
@@ -97,10 +97,20 @@ def open_harness(
     cwd: Path | None = None,
     tools: bool = False,
     system_prompt: str | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> Iterator[DeepSeekHarness]:
-    env = {"KREPROLAB_MODEL_API_KEY": config.api_key}
+    env: dict[str, str] = {}
+    if extra_env:
+        env.update(extra_env)
+    env["KREPROLAB_MODEL_API_KEY"] = config.api_key
     if system_prompt is not None:
         env["DSH_SYSTEM_PROMPT"] = system_prompt
+    workspace: str | None = None
+    if cwd is not None:
+        resolved_cwd = Path(cwd).resolve()
+        workspace = str(resolved_cwd)
+        # 阻断无 .git 的内核源码目录向上穿透到外层宿主 Git 仓库
+        env.setdefault("GIT_CEILING_DIRECTORIES", str(resolved_cwd.parent))
     with ExitStack() as stack:
         if dsh_home is None:
             home = Path(stack.enter_context(TemporaryDirectory(prefix="kreprolab-")))
@@ -110,7 +120,6 @@ def open_harness(
         # JSON is valid YAML, including quoting for model IDs and API URLs.
         patch_path = home / "model.patch.yml"
         patch_path.write_text(json.dumps(_harness_patch(config, tools)), encoding="utf-8")
-        workspace = str(Path(cwd).resolve()) if cwd is not None else None
         harness = DeepSeekHarness(DeepSeekHarnessConfig(
             provider="kreprolab-openai",
             model=config.model,

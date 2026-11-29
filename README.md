@@ -1,78 +1,71 @@
 # KReproLab
 
+面向 Linux 内核历史漏洞复现研究的自动化环境构建框架：输入 CVE 编号，自动完成多源情报采集、受影响版本推断与未修复预检、`uv` 风格的每目录独立内核工具链准备、基于 DSH SDK 的多轮触发配置推断，以及分层构建可启动可观测的最小系统内核并通过 QEMU 冒烟验证。
+
 ## 模型接入
 
-在仓库根目录编辑 `model.json`。首次检出仓库时，从 `model.example.json` 复制一份，再填写这三个字段。
+在仓库根目录编辑 `model.json`（首次使用从 `model.example.json` 复制）：
 
 | 字段 | 填写内容 |
 | --- | --- |
-| `base_url` | OpenAI Chat Completions 兼容接口的基础地址，例如 `https://gateway.example/v1`。也可以填写完整的 `/chat/completions` 地址。 |
+| `base_url` | OpenAI Chat Completions 兼容接口基础地址（如 `https://api.deepseek.com`）。 |
 | `api_key` | 该服务的 API Key。 |
-| `model` | 服务端接受的模型 ID。 |
+| `model` | 服务端模型 ID。 |
 
-`model.json` 已加入 Git 忽略规则。切换模型时修改这份文件即可。运行以下命令会通过 DeepSeek Harness 发送一条简短测试消息并打印模型回复。
+测试模型连通性：
 
 ```bash
 uv run kreprolab
 ```
 
-可用 `uv run kreprolab --config /path/to/model.json` 指定另一份配置。CVE 工作流也会使用这份配置启动 DSH Agent，因此 `model.json` 必须是完整可用的配置。
-
-## 采集 CVE、推断触发配置并构建内核
-
-在仓库根目录运行以下命令。此工作流读取 `model.json` 的完整配置：`model` 用于命名，`base_url` 和 `api_key` 用于最后的 DSH 步骤。它联网查询 CVE Program 的公开记录，API 不可用时尝试其官方镜像。
+## 端到端构建复现内核
 
 ```bash
 uv run kreprolab CVE-2024-41000
 ```
 
-每次运行在当前目录的 `runtime/` 下建立一个子目录，按本地日期、模型名和当日同模型的运行序号命名，例如 `runtime/20261126glm5.2-1/`。序号从 `1` 开始，失败运行也占用序号，模型名中的 `/` 等特殊字符会编码。`runtime/` 已加入 Git 忽略规则。构建相关配置和产物统一放在运行目录的 `build/` 下：
+常用可选参数：
+- `--kernel-version <X.Y.Z>`：显式指定目标受影响内核版本（覆盖自动推断）。
+- `--no-debug-overlay`：关闭默认开启的 `KASAN` / `SLUB_DEBUG` / 命名空间复现增强层，仅保留 QEMU 最小启动层。
+- `--skip-boot-check`：跳过构建完成后的 QEMU 无交互启动冒烟测试。
+- `--config /path/to/model.json`：指定其他模型配置文件。
+
+## 运行目录与产物结构
+
+每次运行在 `runtime/<日期+模型+序号>/` 下建立独立实验目录，共享下载缓存位于 `runtime/.cache/{sources,toolchains}/`：
 
 ```text
 runtime/<run>/
 ├── run.json
 ├── cve.json
-├── linux-<版本>/
-├── .dsh/
+├── patch.diff                   # 自动拉取的上游修复补丁（若可用）
+├── linux-<版本>/                # 解压并通过未修复预检的目标内核源码
+├── toolchain/                   # uv 风格的本目录专属兼容内核工具链
+│   ├── toolchain.json
+│   ├── activate                 # `source toolchain/activate` 即可手动编译/调试
+│   ├── sysroot -> ...           # 指向缓存的版本匹配 crosstool（离线时降级宿主包装）
+│   └── bin/                     # x86_64-linux-*、gcc、hostcc、hostcxx
+├── .dsh/                        # DSH 会话日志
 └── build/
-    ├── trigger.candidate.config
-    ├── trigger.config
-    ├── resolved.config
-    ├── trigger-config.json
-    ├── agent-run.json
-    ├── cc-wrapper.sh
-    ├── bzImage
-    ├── build.log
-    ├── build.json
-    ├── kernel/          # 内核 O= 构建目录
-    └── modules/         # gating symbol 为 m 时
+    ├── trigger.candidate.config # Agent 候选触发片段
+    ├── trigger.config           # 纯净的 Kconfig 子集最小触发片段（供独立评分器使用）
+    ├── resolved.config          # 基线合并最小触发片段后的纯净完整配置
+    ├── bootable.config          # 叠加 QEMU 启动层与 KASAN/复现增强层后的实际构建配置
+    ├── trigger-config.json      # 门控符号、路径符号、受影响函数与最小化校验报告
+    ├── agent-run.json           # DSH 多轮自愈轨迹记录
+    ├── bzImage                  # 编译产出的 x86_64 内核镜像
+    ├── initramfs.cpio.gz        # 极简自包含根文件系统（支持自动加载模块与 9p 共享目录）
+    ├── run-qemu.sh              # 一键启动复现环境脚本（可传入本地 PoC 目录挂载到 /mnt/host）
+    ├── boot-smoke.log           # QEMU 启动冒烟测试串口日志
+    ├── build.log                # 完整内核构建日志
+    ├── build.json               # 构建元数据、nm 符号核验与启动验证结果
+    ├── kernel/                  # 内核 O= 构建树
+    └── modules/                 # 门控符号为 m 时的模块安装树（已自动打入 initramfs）
 ```
 
-- `run.json` 记录 CVE、模型、起止时间、运行状态和每个数据源的查询结果。
-- `cve.json` 保存已读取的公告元数据，包括标题、描述、发布与更新时间、CWE、CVSS、上游内核适用版本和公告列出的 kernel.org 修复链接。版本规则保留公告中的上下界、比较类型、分支状态与默认状态，并记录提供方。版本上界按原规则解释，发行版的回移修复需要查阅发行版公告。
+编译验证通过后，可直接启动交互式虚拟机并挂载宿主机 PoC 目录进行复现实验：
 
-对于 `vendor: n/a`、`product: kernel` 这类非标准 CNA，若描述或引用能佐证 Linux 内核，会把该 product 以 `scope: description/reference` 记入 `upstream_kernel`。仍无法确认时标记为 `partial`：`run.json`/`cve.json` 的 `coverage` 区分 `kernel_scope_unverified` 与 `affected_versions_unavailable`，`cve.json` 的 `reported_affected` 保留原始产品条目及提供方，仅供审阅，不用于自动选择源码版本。CLI 在 stderr 提示查看报告，并以退出码 1 结束。
-
-收集状态为 `completed` 时，命令继续执行：
-
-1. 读取该次运行的 `cve.json`，输出首个受影响的稳定 Linux 内核版本；若公告只给出 rc，则输出归一化后的 rc 版本（如 `5.17-rc6`）。
-2. 获取该版本的源码：stable 版本优先从 kernel.org 下载，不可用时回退 GitHub `gregkh/linux`；rc 版本从 GitHub `torvalds/linux` 对应 tag 下载。下载过程中在 stderr 显示进度条（仅 TTY；归档没有 `Content-Length` 时显示不确定进度），解压到同一运行目录的 `linux-<版本号>/`，压缩包解压后删除。
-3. 执行最小触发配置推断：
-   - DSH `sdk-minimal` Agent 读取 `cve.json` 和源码，定位受影响代码的 gating symbol，给出候选配置和证据。
-   - 确定性 Kconfig 层以 `x86_64_defconfig` 为基线合并候选片段，运行 `make olddefconfig`，校验 gating symbol 仍为 `y`/`m`，再贪心删除不影响 gating 的选项。
-   - 若受影响代码无条件编译（核心代码），使用 `gating_kind=unconditional` 且 `gating_symbols=[]`；`trigger.config` 可为空，`resolved.config` 为基线配置。
-   - `build/trigger.candidate.config`：Agent 的原始候选片段。
-   - `build/trigger.config`：Kconfig 级子集最小触发片段；不包含调试/启动选项。
-   - `build/resolved.config`：合并基线并经 olddefconfig 解析后的完整配置，可直接作为后续构建输入。
-   - `build/trigger-config.json`：证据、gating/candidate symbols、olddefconfig 校验和最小化记录。
-   - `build/agent-run.json`：本轮 Agent 的结果、事件与通知。
-   - `.dsh/`：该次运行的 DSH home 和 JSONL 会话记录。
-
-4. 使用 `build/resolved.config` 构建 x86_64 内核镜像：
-   - 在 `build/kernel/` 下执行 `make olddefconfig` 和 `make -j bzImage`，不修改源码树。
-   - 镜像复制到 `build/bzImage`；构建日志写入 `build/build.log`；构建元数据写入 `build/build.json`。
-   - 若 `build/trigger-config.json` 中任一 gating symbol 解析为 `m`，同时构建模块并安装到 `build/modules/`。
-   - 测试镜像会禁用 QEMU/BIOS 启动不需要的 `CONFIG_EFI_STUB`；旧内核的 EFI stub 在 GCC C23 默认下会编译失败。该覆盖只作用于 `build/kernel/.config`，记录在 `build/build.json`，不修改 `build/resolved.config`。
-   - 构建时生成临时 CC wrapper，把内核顶层 Makefile 的 `-std=gnu89`/`gnu11` 补回给自行重置 flags 的子目录（如 `arch/x86/realmode`、EFI stub），避免新 GCC 的 C23 默认标准破坏旧内核；wrapper 路径和标准写入 `build.json`。
-
-完整内核构建由确定性的构建步骤在 Agent 结束后执行，不由 Agent 发起。Agent 在当前 run 目录内使用 shell 检查源码，允许 Kconfig-only 命令（defconfig、merge_config、olddefconfig），但不得构建完整内核、修改源码或下载其他内容。olddefconfig 校验需要内核 Kconfig 工具链（`make`、`gcc`、`flex`、`bison`、`bc`、`perl` 等）；缺少工具链时该步骤失败并保留 Agent 产物。`bzImage` 构建还需要 libssl、pahole（启用 BTF 时）、kmod（安装模块时）等常见依赖，具体以构建日志为准。依赖解释目前由 Agent 定向检查 Kconfig 完成，olddefconfig 作为硬校验；kconfig-mcp 尚未接入。当前产物是 `bzImage` 和按需模块，尚未生成 initramfs/rootfs 或执行 QEMU 启动。未发现明确的上游受影响版本时标记为 `partial`，并保留能确认的信息。查无公开记录、撤回或查询失败时以对应状态写入 `run.json`。命令只在所有步骤成功时返回退出码 `0`。
+```bash
+./runtime/<run>/build/run-qemu.sh /path/to/poc_dir
+# 虚拟机内宿主机目录自动挂载在 /mnt/host
+```

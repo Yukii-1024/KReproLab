@@ -1,14 +1,10 @@
-"""下载并解压指定版本的 Linux 内核源码到 CVE 运行目录。
-
-版本号来自 affected_linux_version()，如 "5.10.215" 或 "5.17-rc6"。
-stable 版本优先从 kernel.org 下载，不可用时回退到 GitHub 镜像；
-rc 版本使用 GitHub torvalds/linux 对应 tag（kernel.org 未提供该归档路径）。
-解压后位于 <run 目录>/linux-<版本号>/，与 cve.json 同目录，压缩包解压后删除。
-"""
+"""下载、缓存并解压指定版本的 Linux 内核源码，并基于上游补丁预检源码是否处于未修复状态。"""
 
 import gzip
 import lzma
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
 import time
@@ -19,17 +15,20 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from .affected import normalize_kernel_version
+
 KERNEL_CDN = "https://cdn.kernel.org/pub/linux/kernel"
 GITHUB_CDN = "https://codeload.github.com"
 ARCHIVE_CHUNK_BYTES = 1024 * 1024
 MAX_ARCHIVE_BYTES = 1024**3
+PATCH_FILE = "patch.diff"
 _VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+)+(?:-rc[0-9]+)?")
 
 
 def _source_candidates(version: str) -> Iterator[tuple[str, str]]:
     if "-rc" not in version:
-        major = version.split(".", 1)[0]
-        yield f"{KERNEL_CDN}/v{major}.x/linux-{version}.tar.xz", ".tar.xz"
+        series = "v2.6" if version.startswith("2.6.") else f"v{version.split('.', 1)[0]}.x"
+        yield f"{KERNEL_CDN}/{series}/linux-{version}.tar.xz", ".tar.xz"
         repo = "gregkh/linux" if version.count(".") >= 2 else "torvalds/linux"
     else:
         repo = "torvalds/linux"
@@ -53,7 +52,7 @@ def _content_length(response) -> int | None:
     return length if length > 0 else None
 
 
-class _Progress:
+class ProgressBar:
     def __init__(self, label: str, total: int | None, *, stream=None, enabled: bool | None = None) -> None:
         self.label = label if len(label) <= 28 else "..." + label[-25:]
         self.total = total
@@ -106,73 +105,153 @@ class _Progress:
         self.stream.flush()
 
 
-def _download(url: str, destination: Path) -> None:
+def download_stream(url: str, destination: Path, *, max_bytes: int = MAX_ARCHIVE_BYTES) -> None:
     request = Request(url, headers={"User-Agent": "KReproLab"})
-    with urlopen(request, timeout=60) as response:
-        progress = _Progress(urlsplit(url).path.rsplit("/", 1)[-1], _content_length(response))
+    with urlopen(request, timeout=90) as response:
+        progress = ProgressBar(urlsplit(url).path.rsplit("/", 1)[-1], _content_length(response))
         try:
             with destination.open("wb") as output:
                 total = 0
                 while chunk := response.read(ARCHIVE_CHUNK_BYTES):
                     total += len(chunk)
-                    if total > MAX_ARCHIVE_BYTES:
-                        raise ValueError(f"kernel source archive exceeded size limit: {url}")
+                    if total > max_bytes:
+                        raise ValueError(f"archive exceeded size limit: {url}")
                     output.write(chunk)
                     progress.update(len(chunk))
         finally:
             progress.close()
 
 
-def _download_archive(version: str, destination: Path) -> Path:
+def _cache_directory(run_directory: Path) -> Path:
+    cache = run_directory.resolve().parent / ".cache" / "sources"
+    cache.mkdir(parents=True, exist_ok=True)
+    return cache
+
+
+def _acquire_archive(version: str, cache_dir: Path) -> Path:
+    for suffix in (".tar.xz", ".tar.gz"):
+        cached = cache_dir / f"linux-{version}{suffix}"
+        if cached.is_file() and cached.stat().st_size > 0:
+            return cached
+
     failures: list[str] = []
     for url, suffix in _source_candidates(version):
-        archive = destination / f"linux-{version}{suffix}"
+        target = cache_dir / f"linux-{version}{suffix}"
+        partial = cache_dir / f".linux-{version}{suffix}.part"
         try:
-            _download(url, archive)
+            download_stream(url, partial)
+            partial.replace(target)
         except HTTPError as error:
             error.close()
-            archive.unlink(missing_ok=True)
+            partial.unlink(missing_ok=True)
             failures.append(f"{url} (HTTP {error.code})")
         except OSError as error:
-            archive.unlink(missing_ok=True)
+            partial.unlink(missing_ok=True)
             failures.append(f"{url} ({error})")
         else:
-            return archive
+            return target
     raise ValueError("no kernel source archive available: " + "; ".join(failures))
 
 
+def _extract_archive(archive: Path, temporary_path: Path, expected_name: str) -> Path:
+    with tarfile.open(archive, mode="r:*") as tar:
+        tar.extractall(temporary_path, filter="data")
+    extracted = temporary_path / expected_name
+    if extracted.is_dir():
+        return extracted
+    subdirs = [item for item in temporary_path.iterdir() if item.is_dir()]
+    if len(subdirs) == 1:
+        return subdirs[0]
+    raise ValueError(f"kernel source archive did not contain {expected_name}")
+
+
 def download_linux_source(version: str, run_directory: str | Path) -> Path:
-    """下载并解压指定版本的内核源码，返回源码目录。
-
-    Args:
-        version: Linux 内核版本号，如 "5.10.215" 或 "5.17-rc6"。
-        run_directory: collect_cve() 返回的 run 目录，即 cve.json 所在目录。
-
-    Returns:
-        解压后的源码目录，位于 run_directory 下；已存在时直接复用。
-
-    Raises:
-        ValueError: 版本号不合法，所有下载源都失败，或源码归档损坏。
-        OSError: 文件操作失败。
-    """
-    if not _VERSION_RE.fullmatch(version):
+    """下载并解压指定版本的内核源码，优先复用 runtime/.cache/sources 缓存。"""
+    normalized = normalize_kernel_version(version) or version.strip()
+    if not _VERSION_RE.fullmatch(normalized):
         raise ValueError(f"invalid Linux kernel version: {version!r}")
-    run_directory = Path(run_directory)
-    source = run_directory / f"linux-{version}"
+    run_directory = Path(run_directory).resolve()
+    source = run_directory / f"linux-{normalized}"
     if source.is_dir():
         return source
 
     run_directory.mkdir(parents=True, exist_ok=True)
+    cache_dir = _cache_directory(run_directory)
     with TemporaryDirectory(prefix=".kernel-source-", dir=run_directory) as temporary:
         temporary_path = Path(temporary)
-        archive = _download_archive(version, temporary_path)
+        archive = _acquire_archive(normalized, cache_dir)
         try:
-            with tarfile.open(archive, mode="r:*") as tar:
-                tar.extractall(temporary_path, filter="data")
+            extracted = _extract_archive(archive, temporary_path, source.name)
         except (tarfile.TarError, EOFError, lzma.LZMAError, gzip.BadGzipFile) as error:
-            raise ValueError(f"invalid kernel source archive for {version}: {error}") from error
-        extracted = temporary_path / source.name
-        if not extracted.is_dir():
-            raise ValueError(f"kernel source archive did not contain {source.name}")
+            # 缓存归档若损坏则清理并重新下载一次
+            archive.unlink(missing_ok=True)
+            archive = _acquire_archive(normalized, cache_dir)
+            try:
+                extracted = _extract_archive(archive, temporary_path, source.name)
+            except (tarfile.TarError, EOFError, lzma.LZMAError, gzip.BadGzipFile) as retry_error:
+                raise ValueError(f"corrupted kernel source archive for {normalized}: {retry_error}") from error
         extracted.replace(source)
     return source
+
+
+def verify_source_unpatched(source: Path, patch_path: Path) -> dict:
+    """结合上游修复补丁预检目标源码树是否尚未打补丁（即仍处于受影响状态）。
+
+    Returns:
+        {"status": "vulnerable" | "already_patched" | "inconclusive", "detail": str}
+    """
+    if not patch_path.is_file():
+        return {"status": "inconclusive", "detail": "no upstream patch available"}
+    patch_bin = shutil.which("patch")
+    if patch_bin:
+        forward = subprocess.run(
+            [patch_bin, "--dry-run", "-p1", "-N", "-f", "-s", "-d", str(source)],
+            stdin=patch_path.open("rb"),
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        if forward.returncode == 0:
+            return {"status": "vulnerable", "detail": "upstream fix patch applies cleanly forward"}
+        reverse = subprocess.run(
+            [patch_bin, "--dry-run", "-R", "-p1", "-f", "-s", "-d", str(source)],
+            stdin=patch_path.open("rb"),
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        if reverse.returncode == 0:
+            return {"status": "already_patched", "detail": "upstream fix patch applies cleanly in reverse"}
+
+    # 回退：基于补丁 hunk 的特征增删行比对
+    text = patch_path.read_text(encoding="utf-8", errors="replace")
+    current_file: Path | None = None
+    file_content = ""
+    added_hits = 0
+    added_total = 0
+    removed_hits = 0
+    removed_total = 0
+    for line in text.splitlines():
+        if line.startswith("+++ b/"):
+            rel = line[6:].strip()
+            current_file = source / rel
+            file_content = current_file.read_text(encoding="utf-8", errors="replace") if current_file.is_file() else ""
+        elif current_file is not None and file_content:
+            if line.startswith("+") and not line.startswith("+++"):
+                snippet = line[1:].strip()
+                if len(snippet) >= 12 and not snippet.startswith(("//", "/*", "*", "}", "{")):
+                    added_total += 1
+                    if snippet in file_content:
+                        added_hits += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                snippet = line[1:].strip()
+                if len(snippet) >= 12 and not snippet.startswith(("//", "/*", "*", "}", "{")):
+                    removed_total += 1
+                    if snippet in file_content:
+                        removed_hits += 1
+
+    if added_total >= 1 and added_hits == added_total and (removed_total == 0 or removed_hits == 0):
+        return {"status": "already_patched", "detail": "patched code lines already present in source"}
+    if removed_total >= 1 and removed_hits == removed_total and added_hits == 0:
+        return {"status": "vulnerable", "detail": "unpatched code lines verified in source"}
+    return {"status": "inconclusive", "detail": "patch context diverged across branches"}
