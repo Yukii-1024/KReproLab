@@ -70,6 +70,9 @@ BOOT_OVERLAY_LINES = (
 DEBUG_OVERLAY_BASE_LINES = (
     "CONFIG_NAMESPACES=y",
     "CONFIG_USER_NS=y",
+    # 让 arch/x86/entry/thunk_64.S 产生符号；空对象在新 binutils 下无 symtab，
+    # 旧 objtool 会以 "missing symbol table" 失败。
+    "CONFIG_PREEMPT=y",
     "CONFIG_NET_NS=y",
     "CONFIG_IPC_NS=y",
     "CONFIG_PID_NS=y",
@@ -134,20 +137,56 @@ def _compose_overlay_lines(
     *,
     debug_overlay: bool,
     kver_str: str,
-    toolchain_mode: str,
 ) -> list[str]:
     lines = list(BOOT_OVERLAY_LINES)
     kver = parse_kernel_version(kver_str)
     if debug_overlay:
         lines.extend(DEBUG_OVERLAY_BASE_LINES)
-        # <5.4 旧内核在离线宿主高版本 GCC 包装模式下跳过 KASAN 以防旧版 __asan_global ABI 不兼容
-        if toolchain_mode == "crosstool" or kver is None or kver.branch >= (5, 4):
+        # <4.19 旧内核的 KASAN 全局注册与旧 GCC 的 __asan_global ABI 不兼容，
+        # 在 __asan_register_globals 早期自崩；保留启动与 Oops 观测，不启用 KASAN。
+        if kver is not None and kver.branch >= (4, 19):
             lines.extend(KASAN_OVERLAY_LINES)
     lines.extend(SANITY_OVERLAY_LINES)
     if shutil.which("pahole") is None:
         lines.append("# CONFIG_DEBUG_INFO_BTF is not set")
         lines.append("# CONFIG_DEBUG_INFO_BTF_MODULES is not set")
     return lines
+
+
+def _build_legacy_relocs_tool(source: Path, build_root: Path, toolchain: KernelToolchain) -> Path:
+    """构建支持 R_X86_64_PLT32 的宿主 relocs 工具，避免修改目标内核源码。"""
+    tools = source / "arch/x86/tools"
+    compat = build_root / "compat" / "relocs"
+    compat.mkdir(parents=True, exist_ok=True)
+    for name in ("relocs.c", "relocs.h", "relocs_32.c", "relocs_64.c", "relocs_common.c"):
+        shutil.copy2(tools / name, compat / name)
+    relocs_source = compat / "relocs.c"
+    text = relocs_source.read_text(encoding="utf-8")
+    if "case R_X86_64_PLT32:" not in text:
+        text = text.replace(
+            "case R_X86_64_PC32:",
+            "case R_X86_64_PLT32:\n\tcase R_X86_64_PC32:",
+            1,
+        )
+        relocs_source.write_text(text, encoding="utf-8")
+    output = compat / "relocs"
+    command = [
+        str(toolchain.hostcc),
+        "-O2",
+        "-I", str(tools),
+        "-I", str(source / "arch/x86/include"),
+        "-I", str(source / "include"),
+        "-I", str(source / "tools/include"),
+        "-I", str(compat),
+        str(compat / "relocs_64.c"),
+        str(compat / "relocs_32.c"),
+        str(compat / "relocs_common.c"),
+        "-o", str(output),
+    ]
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise ValueError(f"building legacy relocs tool failed: {(result.stderr or result.stdout).strip()[:1000]}")
+    return output
 
 
 def _run_make(command: list[str], env: dict[str, str], log, log_path: Path) -> None:
@@ -290,6 +329,13 @@ def build_kernel_image(
             if modules is None or modules.is_dir():
                 return BuildArtifacts(image, initramfs_path, runner_path, bootable_config, report_path, modules)
 
+    if shutil.which("bc") is None:
+        raise StageError(
+            "kernel_build",
+            "missing host tool bc required by Kbuild",
+            hint="bc generates include/generated/timeconst.h; install it and ensure it is on PATH.",
+        )
+
     if toolchain is None:
         toolchain = ensure_toolchain(run_directory, version, source=source)
 
@@ -319,7 +365,6 @@ def build_kernel_image(
     overlay_lines = _compose_overlay_lines(
         debug_overlay=debug_overlay,
         kver_str=version,
-        toolchain_mode=toolchain.mode,
     )
     jobs = os.cpu_count() or 1
     started = datetime.now().astimezone()
@@ -376,7 +421,15 @@ def build_kernel_image(
             build_modules = any(boot_vals.get(sym) == "m" for sym in protected_syms)
             report["modules"] = f"{BUILD_ROOT}/{MODULES_DIRECTORY}" if build_modules else None
 
-            make_base = ["make", "-C", str(source), f"O={kernel_directory}", *toolchain.make_args()]
+            compat_args: list[str] = []
+            build_version = parse_kernel_version(version)
+            if build_version is not None and build_version.branch < (4, 15):
+                relocs_tool = _build_legacy_relocs_tool(source, build_root, toolchain)
+                compat_args.append(f"CMD_RELOCS={relocs_tool}")
+            make_base = [
+                "make", "-C", str(source), f"O={kernel_directory}",
+                *toolchain.make_args(), *compat_args,
+            ]
             _run_make([*make_base, f"-j{jobs}", "bzImage"], toolchain.env(), log, log_path)
 
             if build_modules:
@@ -403,6 +456,7 @@ def build_kernel_image(
             initramfs_path,
             modules_root=modules_directory if build_modules else None,
             strip_bin=strip_bin,
+            cache_dir=run_directory.parent / ".cache" / "busybox",
         )
         write_qemu_runner(runner_path, image, initramfs_path)
 

@@ -28,6 +28,7 @@ CROSSTOOL_BASES = (
     "https://mirrors.edge.kernel.org/pub/tools/crosstool/files/bin/x86_64",
 )
 FALLBACK_VERSIONS: dict[int, tuple[str, ...]] = {
+    6: ("6.5.0",),
     8: ("8.5.0",),
     9: ("9.5.0",),
     10: ("10.5.0",),
@@ -93,7 +94,14 @@ def _compiler_standard(source: Path | None, kver: ParsedVersion | None) -> str:
 def _preferred_gcc_majors(kver: ParsedVersion | None) -> tuple[int, ...]:
     if kver is None:
         return (13, 14, 12, 11)
-    if kver.branch < (4, 19):
+    if kver.branch < (4, 15):
+        # GCC 7+ 的 __builtin_constant_p 跳线程优化会让 4.9 的 ilog2() 引用
+        # ____ilog2_NaN；新 binutils 的 R_X86_64_PLT32 也会让 4.12 的
+        # vmlinux.relocs 失败。4.4/4.9/4.12 使用 GCC 6 预编译工具链。
+        return (6, 8, 9)
+    if kver.branch < (5, 0):
+        # 4.19 在 GCC 11 下 start_secondary 的栈保护器在早期 SMP 启动误报；
+        # 使用同代 GCC 8 工具链。
         return (8, 9, 10)
     if kver.branch < (5, 16):
         return (11, 10, 12)
@@ -262,7 +270,7 @@ def ensure_toolchain(
         try:
             meta = json.loads(manifest_path.read_text(encoding="utf-8"))
             if (
-                meta.get("schema_version") == 2
+                meta.get("schema_version") == 6
                 and meta.get("kernel_version") == kernel_version
                 and meta.get("compiler_standard") == standard
             ):
@@ -289,10 +297,22 @@ def ensure_toolchain(
 
     needs_legacy_ld_align = kver is not None and kver.branch < (4, 15)
     needs_fcommon = kver is not None and kver.branch < (5, 6)
+    common_flag = " -fcommon" if needs_fcommon else ""
 
     host_gcc = Path(shutil.which("gcc") or "/usr/bin/gcc").resolve()
     host_gxx = Path(shutil.which("g++") or "/usr/bin/g++").resolve()
-    _write_executable(bin_dir / "hostcc", _cc_wrapper_script(host_gcc, "-std=gnu11 -fcommon"))
+    host_cc_flags = "-std=gnu11 -fcommon"
+    if kver is not None and kver.branch < (5, 0):
+        # 旧内核的 SELinux classmap 以 PF_MAX<=44 为硬断言，而新宿主 glibc
+        # 在包含 sys/socket.h 后把 PF_MAX 重定义为 46；先引入再覆盖，
+        # 只影响内核构建期宿主工具，不改变目标内核 ABI。
+        compat_header = root / "host-compat.h"
+        compat_header.write_text(
+            "#include <sys/socket.h>\n#undef PF_MAX\n#define PF_MAX 44\n",
+            encoding="utf-8",
+        )
+        host_cc_flags += f' -include "{compat_header}"'
+    _write_executable(bin_dir / "hostcc", _cc_wrapper_script(host_gcc, host_cc_flags))
     _write_executable(
         bin_dir / "hostcxx",
         f'#!/bin/sh\nexec "{host_gxx}" -std=gnu++14 "$@" -Wno-error -Wno-deprecated-declarations\n',
@@ -313,7 +333,7 @@ def ensure_toolchain(
             _symlink_or_wrap(bin_dir / f"x86_64-linux-{tool}", raw_bin / f"{raw_prefix}{tool}")
         mode = "crosstool"
         gcc_version = _detect_version_line(real_gcc)
-        extra_cc_flags = f"{standard} -fno-PIE"
+        extra_cc_flags = f"{standard} -fno-PIE{common_flag}"
         # PATH 中的裸 gcc 指向带完整 glibc 头文件的 hostcc，确保清理了 CROSS_COMPILE 的主机辅助工具正常编译
         _symlink_or_wrap(bin_dir / "gcc", bin_dir / "hostcc")
     else:
@@ -329,7 +349,6 @@ def ensure_toolchain(
             _symlink_or_wrap(bin_dir / f"x86_64-linux-{tool}", Path(found).resolve())
         mode = "host-wrapped"
         gcc_version = _detect_version_line(real_gcc)
-        common_flag = " -fcommon" if needs_fcommon else ""
         extra_cc_flags = f"{standard} -fno-PIE{common_flag}"
         _symlink_or_wrap(bin_dir / "gcc", bin_dir / "hostcc")
 
@@ -353,7 +372,7 @@ export PATH="{bin_dir}:$PATH"
     (root / "activate").write_text(activate_script, encoding="utf-8")
 
     manifest = {
-        "schema_version": 2,
+        "schema_version": 6,
         "kernel_version": kernel_version,
         "mode": mode,
         "gcc_version": gcc_version,

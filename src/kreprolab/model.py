@@ -14,6 +14,8 @@ class ModelConfig:
     base_url: str
     api_key: str = field(repr=False)
     model: str
+    rounds: int = 3
+    headers: dict[str, str] = field(default_factory=dict, repr=False)
 
     @staticmethod
     def _read_fields(path: Path) -> dict:
@@ -24,8 +26,10 @@ class ModelConfig:
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise ValueError(f"{path} must contain valid UTF-8 JSON.") from None
 
-        if not isinstance(data, dict) or data.keys() != {"base_url", "api_key", "model"}:
-            raise ValueError(f"{path} must contain exactly base_url, api_key and model.")
+        required = {"base_url", "api_key", "model"}
+        allowed = required | {"rounds", "headers"}
+        if not isinstance(data, dict) or not required.issubset(data) or not set(data).issubset(allowed):
+            raise ValueError(f"{path} must contain base_url, api_key, model and optional rounds, headers.")
         return data
 
     @staticmethod
@@ -52,7 +56,16 @@ class ModelConfig:
             valid_url = False
         if not valid_url:
             raise ValueError(f"{path}: base_url must be an HTTP or HTTPS API URL.")
-        return cls(base_url=base_url, api_key=api_key, model=model)
+        rounds = data.get("rounds", 3)
+        if isinstance(rounds, bool) or not isinstance(rounds, int) or (rounds != -1 and rounds < 1):
+            raise ValueError(f"{path}: rounds must be a positive integer, or -1 for infinite retries.")
+        headers = data.get("headers", {})
+        if not isinstance(headers, dict) or any(
+            not isinstance(name, str) or not name or not isinstance(value, str) or not value
+            for name, value in headers.items()
+        ):
+            raise ValueError(f"{path}: headers must map non-empty header names to non-empty string values.")
+        return cls(base_url=base_url, api_key=api_key, model=model, rounds=rounds, headers=headers)
 
 
 def _harness_patch(config: ModelConfig, tools: bool) -> list[dict]:
@@ -67,22 +80,21 @@ def _harness_patch(config: ModelConfig, tools: bool) -> list[dict]:
             {"id": "tool-fs", "disabled": True},
             {"id": "tool-working-directory", "disabled": True},
         ])
+    provider: dict = {
+        "api": "openai-completions",
+        "apiKeyEnv": "KREPROLAB_MODEL_API_KEY",
+        "baseURL": config.base_url,
+        "models": [{"id": config.model}],
+        "retryPolicy": {"mode": "normal", "maxRetries": 2},
+    }
+    if config.headers:
+        provider["headers"] = dict(config.headers)
     patch.append({
         "insert": [
             {
                 "id": "llm-pi-ai",
                 "name": "@deepseek-ai/dsh-llm-pi-ai",
-                "config": {
-                    "providers": {
-                        "kreprolab-openai": {
-                            "api": "openai-completions",
-                            "apiKeyEnv": "KREPROLAB_MODEL_API_KEY",
-                            "baseURL": config.base_url,
-                            "models": [{"id": config.model}],
-                            "retryPolicy": {"mode": "normal", "maxRetries": 2},
-                        },
-                    },
-                },
+                "config": {"providers": {"kreprolab-openai": provider}},
             },
         ],
     })
@@ -98,6 +110,7 @@ def open_harness(
     tools: bool = False,
     system_prompt: str | None = None,
     extra_env: dict[str, str] | None = None,
+    request_timeout_seconds: float | None = None,
 ) -> Iterator[DeepSeekHarness]:
     env: dict[str, str] = {}
     if extra_env:
@@ -129,6 +142,7 @@ def open_harness(
             env=env,
             cwd=workspace,
             runtime_cwd=workspace,
+            request_timeout_seconds=request_timeout_seconds,
         ))
         try:
             harness.start()

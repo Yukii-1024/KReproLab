@@ -1,5 +1,6 @@
 {
   "base_url": "https://api.example.com/v1",
   "api_key": "",
-  "model": ""
+  "model": "",
+  "rounds": 3
 }
